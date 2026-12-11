@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Hitomi 批量下载器</title>
+  <link rel="stylesheet" href="manager.css" />
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <div class="logo">H</div>
+      <div class="brand-text">
+        <h1>Hitomi 批量下载器 <span id="ver" class="ver" title="扩展版本">v—</span></h1>
+        <p>作者 / 标签 / 搜索页 → 逐部打包成 ZIP</p>
+      </div>
+    </div>
+    <form id="scanForm" class="urlbar" autocomplete="off">
+      <input
+        id="srcUrl"
+        type="text"
+        spellcheck="false"
+        placeholder="粘贴 hitomi.la 列表页地址，例如 https://hitomi.la/artist/nanao-chinese.html"
+      />
+      <button type="submit" id="btnScan" class="primary">抓取列表</button>
+    </form>
+  </header>
+
+  <main>
+    <section class="panel list-panel">
+      <div class="toolbar">
+        <label class="chk"><input type="checkbox" id="chkAll" /><span>全选</span></label>
+        <span id="listStat" class="muted">尚未抓取</span>
+        <span id="dupStat" class="dupstat" hidden></span>
+        <span id="doneStat" class="donestat" hidden></span>
+        <div class="grow"></div>
+        <input id="filter" class="filter" type="search" placeholder="筛选标题 / ID" />
+        <select id="sortSel" class="sortsel" title="列表排序方式">
+          <option value="default">原始顺序</option>
+          <option value="title">名称 A→Z</option>
+          <option value="title-desc">名称 Z→A</option>
+          <option value="pages">页数 多→少</option>
+          <option value="id">ID 新→旧</option>
+        </select>
+      </div>
+
+      <div class="toolbar toolbar-sub">
+        <label class="chk small" title="只显示标题/内容重复的作品">
+          <input type="checkbox" id="chkDupOnly" /><span>只看重复</span>
+        </label>
+        <label class="chk small" title="只显示本地还没有 zip 的作品">
+          <input type="checkbox" id="chkUndoneOnly" /><span>只看未下载</span>
+        </label>
+        <button id="btnDedup" class="ghost sm" type="button" disabled
+          title="每组重复里只保留页数最少的一部（页数多往往是因为多了广告页），其余取消勾选">
+          重复只留一份
+        </button>
+        <div class="grow"></div>
+        <button id="btnPaste" class="ghost sm" type="button">手动粘贴链接</button>
+      </div>
+
+      <div id="listWrap" class="list-wrap">
+        <div id="list" class="rows"></div>
+        <div id="empty" class="empty">
+          <strong>还没有列表</strong>
+          <span>在上面填入列表页地址后点「抓取列表」，或用右上角按钮直接抓当前标签页。</span>
+        </div>
+      </div>
+    </section>
+
+    <aside class="panel side">
+      <details id="setBox" class="setbox" open>
+        <summary>
+          <span>下载设置</span>
+          <span id="setSummary" class="setsum"></span>
+        </summary>
+        <div class="setbody">
+          <div class="field">
+            <label>保存方式</label>
+            <div class="seg" id="saveMode">
+              <button type="button" data-mode="downloads">浏览器下载</button>
+              <button type="button" data-mode="fs">自定义目录</button>
+            </div>
+            <p class="hint" id="saveHint">走浏览器下载目录；若 Chrome 开了「每次询问保存位置」，每部都会弹框。</p>
+          </div>
+
+          <div class="field">
+            <label for="setFolder">子目录（相对保存根目录）</label>
+            <input id="setFolder" type="text" value="Hitomi" spellcheck="false" />
+          </div>
+
+          <div class="field">
+            <div class="pathline">
+              <span class="pathlabel">实际位置</span>
+              <span id="pathText" class="pathtext">下载目录 / Hitomi</span>
+            </div>
+            <div class="btnrow">
+              <button id="btnPickDir" class="ghost sm" type="button">选择目录…</button>
+              <button id="btnOpenDir" class="ghost sm" type="button">打开目录</button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="setFormat">图片格式</label>
+            <select id="setFormat">
+              <option value="auto">自动（优先 WebP，体积小）</option>
+              <option value="original">原图（保留上传时的格式）</option>
+            </select>
+          </div>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="setConc">并发图片数</label>
+              <input id="setConc" type="number" min="1" max="16" value="6" />
+            </div>
+            <div class="field">
+              <label for="setRetry">失败重试</label>
+              <input id="setRetry" type="number" min="0" max="6" value="3" />
+            </div>
+          </div>
+
+          <div class="checks">
+            <label class="chk small">
+              <input type="checkbox" id="setSub" checked /><span>按作者建子文件夹</span>
+            </label>
+            <label class="chk small" title="本地已有同名 zip 时自动取消勾选，下载时也会直接跳过">
+              <input type="checkbox" id="setSkipDone" checked /><span>跳过已下载</span>
+            </label>
+          </div>
+        </div>
+      </details>
+
+      <div class="actions">
+        <button id="btnStart" class="primary big" type="button">开始下载</button>
+        <button id="btnStop" class="ghost big" type="button" disabled>停止</button>
+      </div>
+
+      <div class="side-head">
+        <h2>任务</h2>
+        <span id="jobStat" class="muted"></span>
+        <div class="grow"></div>
+        <button id="btnClear" class="link" type="button"
+          title="清空任务列表和失败记录；正在跑的任务会被强制结束">清空任务</button>
+      </div>
+
+      <div class="jobtools">
+        <button id="btnRetryFailed" class="ghost sm" type="button" disabled
+          title="把失败的作品重新排进队列">重试失败 (0)</button>
+        <button id="btnReport" class="ghost sm" type="button"
+          title="写出本次结果报告并打开所在文件夹">打开结果目录</button>
+      </div>
+
+      <div id="jobs" class="jobs">
+        <div class="jobs-empty">队列为空</div>
+      </div>
+
+      <details class="diag">
+        <summary>诊断信息</summary>
+        <pre id="diag">—</pre>
+        <button id="btnReset" class="link" type="button">重置站点缓存</button>
+      </details>
+    </aside>
+  </main>
+
+  <div id="pasteModal" class="modal hidden">
+    <div class="modal-box">
+      <h3>手动粘贴作品链接</h3>
+      <p class="muted">每行一个作品页地址，也可以直接写数字 ID。</p>
+      <textarea id="pasteArea" rows="9" spellcheck="false"
+        placeholder="https://hitomi.la/manga/fleur-中文-4174364.html&#10;4174364"></textarea>
+      <div class="modal-actions">
+        <button id="btnPasteCancel" class="ghost" type="button">取消</button>
+        <button id="btnPasteOk" class="primary" type="button">添加</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script src="lib/zip.js"></script>
+  <script src="lib/hitomi.js"></script>
+  <script src="lib/saver.js"></script>
+  <script src="lib/engine.js"></script>
+  <script src="manager.js"></script>
+</body>
+</html>

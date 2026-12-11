@@ -1,0 +1,48 @@
+{
+  "manifest_version": 3,
+  "name": "Hitomi 批量下载器",
+  "version": "1.1.5",
+  "description": "在 Hitomi 的作者/标签/搜索列表页批量抓取作品，逐部打包成 ZIP；支持重复识别、失败重试、已下载跳过与自定义保存目录。",
+  "minimum_chrome_version": "110",
+  "permissions": [
+    "downloads",
+    "storage",
+    "tabs",
+    "contextMenus",
+    "unlimitedStorage",
+    "declarativeNetRequestWithHostAccess"
+  ],
+  "host_permissions": [
+    "*://hitomi.la/*",
+    "*://*.hitomi.la/*",
+    "*://*.gold-usergeneratedcontent.net/*"
+  ],
+  "background": {
+    "service_worker": "sw.js"
+  },
+  "action": {
+    "default_title": "Hitomi 批量下载器",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://hitomi.la/*",
+        "*://*.hitomi.la/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}
