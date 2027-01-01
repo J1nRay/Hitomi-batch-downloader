@@ -8,7 +8,7 @@
 
   const K_SETTINGS = 'hb.settings';
   const K_DONE = 'hb.done'; // { [gid]: { t, base, at } }  已成功下载过的作品
-  const K_FAILED = 'hb.failed'; // [{ gid, title, artist, reason, at }]
+  const K_FAILED = 'hb.failed'; // [{ gid, title, artist, reason, at, forceDownload }]
   const LIST_CAP = 2000;
   const REPORT_NAME = '_下载结果.txt';
 
@@ -29,7 +29,7 @@
     existingNames: new Set(), // 磁盘上已有的 zip 文件名（小写）
     existingKeys: new Set(), // 同上，去掉扩展名并归一化后的 key
     sourceUrl: '',
-    reported: true,
+    resumeMeta: false,
     stopTimer: null
   };
 
@@ -37,11 +37,7 @@
   let staleTicks = 0; // 引擎 running 但没有任何任务在跑的连续秒数
 
   function isHitomiUrl(u) {
-    try {
-      return /(^|\.)hitomi\.la$/i.test(new URL(u).hostname);
-    } catch (e) {
-      return false;
-    }
+    return HB.hitomi.classifyUrl(u).kind !== 'invalid';
   }
 
   function toast(msg, isErr) {
@@ -66,8 +62,7 @@
     format: 'auto',
     subfolderPerArtist: true,
     saveMode: 'downloads',
-    skipDone: true,
-    skipExisting: true
+    skipDone: true
   };
   let settings = Object.assign({}, DEFAULT_SETTINGS);
 
@@ -75,9 +70,11 @@
     const saved = await util.storageGet(K_SETTINGS, null);
     if (saved) settings = Object.assign({}, DEFAULT_SETTINGS, saved);
 
-    // 之前授权过的自定义目录还在，就沿用那种保存方式
-    if (HB.saver.mode === 'fs' && settings.saveMode === 'fs') settings.saveMode = 'fs';
-    else if (settings.saveMode === 'fs' && HB.saver.mode !== 'fs') settings.saveMode = 'downloads';
+    if (settings.saveMode === 'fs' && HB.saver.mode !== 'fs') {
+      settings.saveMode = 'downloads';
+      toast('原自定义目录未授权，当前使用浏览器下载。请先确认保存位置。', true);
+    }
+    delete settings.skipExisting; // 旧版重复存储的开关可能与界面不一致。
 
     $('#setFolder').value = settings.folder;
     $('#setFormat').value = settings.format || 'auto';
@@ -100,12 +97,12 @@
 
   function applySettings() {
     const s = HB.engine.settings;
-    s.concurrency = Math.max(1, Math.min(16, Number(settings.concurrency) || 6));
-    s.retries = Math.max(0, Math.min(6, Number(settings.retries) || 0));
+    s.concurrency = Math.max(1, Math.min(16, Math.trunc(settings.concurrency) || 6));
+    s.retries = Math.max(0, Math.min(6, Math.trunc(settings.retries) || 0));
     s.folder = settings.folder;
     s.format = settings.format === 'original' ? 'original' : 'auto';
     s.subfolderPerArtist = !!settings.subfolderPerArtist;
-    s.skipExisting = !!settings.skipExisting;
+    s.skipExisting = !!settings.skipDone;
     if (HB.saver) HB.saver.mode = settings.saveMode === 'fs' ? 'fs' : 'downloads';
   }
 
@@ -116,19 +113,12 @@
 
   /* ---------------------------------------------------------- 保存位置显示 */
 
-  function folderSegs() {
-    return String(settings.folder || '')
-      .replace(/\\/g, '/')
-      .replace(/^\/+|\/+$/g, '')
-      .split('/')
-      .filter((x) => x.trim());
-  }
-
   function renderPathText() {
     const segs = [];
     if (settings.saveMode === 'fs' && HB.saver.dirName) segs.push(HB.saver.dirName);
     else segs.push('浏览器下载目录');
-    segs.push.apply(segs, folderSegs());
+    const folders = util.folderParts(settings.folder);
+    segs.push(...folders);
     if (settings.subfolderPerArtist) segs.push('<作者>');
     segs.push('<标题>.zip');
     $('#pathText').textContent = segs.join(' / ');
@@ -136,7 +126,7 @@
     const sum = $('#setSummary');
     if (sum) {
       const root = settings.saveMode === 'fs' ? HB.saver.dirName || '自定义目录' : '浏览器下载';
-      sum.textContent = root + ' · ' + (folderSegs().join('/') || '根目录');
+      sum.textContent = root + ' · ' + (folders.join('/') || '根目录');
     }
   }
 
@@ -144,6 +134,7 @@
     const fsOk = HB.saver.supportsFS();
     document.querySelectorAll('#saveMode button').forEach((b) => {
       b.classList.toggle('on', b.dataset.mode === settings.saveMode);
+      b.setAttribute('aria-pressed', String(b.dataset.mode === settings.saveMode));
       if (b.dataset.mode === 'fs') b.disabled = !fsOk;
     });
 
@@ -165,24 +156,25 @@
     if (mode === settings.saveMode) return;
     if (mode === 'fs') {
       if (!HB.saver.supportsFS()) {
-        toast('当前浏览器不支持目录选择，请用 Chrome 86+', true);
+        toast('当前浏览器不支持目录选择，请用 Chrome 110+', true);
         return;
       }
       if (!HB.saver.handle || !(await HB.saver.ready())) {
-        const r = await pickDir();
-        if (!r) return;
+        return pickDir();
       }
     }
     settings.saveMode = mode;
     saveSettings();
     syncMode();
+    await refreshExisting(true);
+    applyDoneFlags();
   }
 
   async function pickDir() {
     try {
       const r = await HB.saver.pick();
       if (!r.granted) {
-        toast('目录授权被拒绝，仍会走浏览器下载', true);
+        toast('目录授权被拒绝，保留原保存位置', true);
         return false;
       }
       settings.saveMode = 'fs';
@@ -221,7 +213,7 @@
     chk.type = 'checkbox';
     chk.checked = !!item.checked;
     chk.addEventListener('change', () => {
-      item.checked = chk.checked;
+      setChecked(item, chk.checked);
       updateStats();
     });
 
@@ -260,7 +252,7 @@
     row.appendChild(chk);
     row.appendChild(main);
 
-    item._el = { row: row, title: title, info: infoTag, dup: dup, done: done };
+    item._el = { row, chk, title, info: infoTag, dup, done };
     updateRow(item); // 重建行时要用已有数据回填，否则会退回「读取中…」
     return row;
   }
@@ -285,22 +277,18 @@
     if (ref.row) ref.row.classList.toggle('is-done', !!item.downloaded);
   }
 
-  function setChecked(item, on) {
+  function setChecked(item, on, manual = true) {
     item.checked = !!on;
-    const row = state.rows.get(item.gid);
-    if (row) {
-      const box = row.querySelector('input[type="checkbox"]');
-      if (box) box.checked = item.checked;
+    if (manual) {
+      item.manual = true;
+      item.forceDownload = on && item.downloaded;
     }
+    if (item._el) item._el.chk.checked = item.checked;
   }
 
   /* ------------------------------------------------------------ 重复识别 */
 
-  /**
-   * 归一化标题：不同上传者常写成「Fleur (中文)」「Fleur 中文」「Fleur[Chinese]」，
-   * 去掉所有标点/括号/空白后比对，能把这些归成同一组。
-   * 只保留字母数字和汉字，所以「Vol.1」「Vol.2」这类不会被误合并。
-   */
+  // 忽略标题大小写、空白和标点，保留字母与数字。
   function titleKey(title) {
     const t = String(title || '')
       .toLowerCase()
@@ -385,11 +373,12 @@
     }, 250);
   }
 
+  const collator = new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' }).compare;
+
   function sortItems() {
     const arr = state.items;
     // 先按「归一化名称」排，同名的一定相邻；再按原始标题、ID 兜底保证顺序稳定
     const ck = (t) => titleKey(t) || '\uffff'; // 标题还没读到的排到最后
-    const collator = (x, y) => x.localeCompare(y, 'zh-Hans-CN', { numeric: true, sensitivity: 'base' });
     // 分段：数字开头 → 拉丁开头 → 其它（中日文）。跟资源管理器的习惯一致
     const rank = (s) => (/^[0-9]/.test(s) ? 0 : /^[a-z]/i.test(s) ? 1 : 2);
     const byTitle = (a, b) => {
@@ -427,35 +416,34 @@
     let unchecked = 0;
 
     for (const arr of state.dupGroups.values()) {
-      if (!arr.some((i) => i.checked)) continue; // 整组都没勾的就不动
+      const selected = arr.filter((it) => it.checked);
+      if (selected.length < 2) continue;
       groups++;
-      let best = arr[0];
-      for (const it of arr) {
-        if ((it.pages || 0) < (best.pages || 0)) best = it;
-      }
-      for (const it of arr) {
-        const want = it === best;
-        if (it.checked !== want) {
-          setChecked(it, want);
-          if (!want) unchecked++;
-        }
+      const best = selected.reduce((a, b) => (b.pages || Infinity) < (a.pages || Infinity) ? b : a);
+      for (const it of selected) {
+        if (it === best) continue;
+        setChecked(it, false);
+        unchecked++;
       }
     }
 
     updateStats();
-    toast('已为 ' + groups + ' 组各保留页数最少的一部，取消勾选 ' + unchecked + ' 部');
+    toast('已处理 ' + groups + ' 组重复作品，取消勾选 ' + unchecked + ' 部');
   }
 
   /* ---------------------------------------------------------- 已下载识别 */
 
   /** 从磁盘上已有的 zip 文件名重建匹配用的索引 */
   async function refreshExisting(force) {
+    const mode = HB.saver.mode;
+    const root = HB.saver.handle;
     let names;
     try {
       names = await HB.saver.listNames(!!force);
     } catch (e) {
       names = new Set();
     }
+    if (HB.saver.mode !== mode || HB.saver.handle !== root) return;
     state.existingNames = names;
     const keys = new Set();
     for (const n of names) {
@@ -467,36 +455,22 @@
   }
 
   function isDownloaded(it) {
-    const rec = state.done[it.gid] || state.done[String(it.gid)];
-    if (rec) {
-      // 有历史记录，但文件已经不在了（被删/移走）——那就还得下
-      if (state.existingNames.size) {
-        const base = String(rec.base || '').toLowerCase();
-        if (base && state.existingNames.has(base)) return true;
-        const k = titleKey(String(rec.base || '').replace(/\.zip$/i, ''));
-        if (k && state.existingKeys.has(k)) return true;
-        return false;
-      }
-      return true; // 列不出目录时先信记录
-    }
+    const base = state.done[it.gid]?.base;
+    if (base && state.existingNames.has(base.toLowerCase())) return true;
     const k = titleKey(it.title);
     return !!(k && state.existingKeys.has(k));
   }
 
-  /** 给单部作品打上「已下载」并自动取消勾选（只做一次，不跟用户手动操作打架） */
+  // 目录或开关变更只恢复自动取消的勾选，保留用户手动选择。
   function applyDoneFlag(it) {
-    const done = isDownloaded(it);
-    it.downloaded = done;
-    if (done && settings.skipDone && !it._doneSeen) {
-      it._doneSeen = true;
-      setChecked(it, false);
-    }
+    it.downloaded = isDownloaded(it);
+    if (!it.manual) setChecked(it, !(it.downloaded && settings.skipDone), false);
     updateRow(it);
   }
 
   function applyDoneFlags() {
     for (const it of state.items) applyDoneFlag(it);
-    updateStats();
+    applyFilter();
   }
 
   /* ------------------------------------------------------------ 渲染/筛选 */
@@ -562,18 +536,18 @@
     const doneItems = state.items.filter((i) => i.downloaded).length;
     const doneStat = $('#doneStat');
     const disk = state.existingNames.size;
-    if (doneItems > 0 || disk > 0) {
+    if (total || disk) {
       doneStat.hidden = false;
       // 只在「磁盘上的 zip 比识别出来的多」时才补这个数字 —— 这正是用户最困惑的场景；
       // 反之（多个重复作品对上同一个文件）不展示，免得看着像算错了
-      doneStat.textContent = '已下载 ' + doneItems + ' 部' + (disk > doneItems ? ' · 磁盘 ' + disk + ' 个' : '');
+      doneStat.textContent = '已下载 ' + doneItems + ' 部' + (disk > doneItems ? ' · 索引 ' + disk + ' 个' : '');
       doneStat.title =
         '只统计「当前列表里」能对上磁盘文件的作品。\n' +
         '索引来源：' +
-        (settings.saveMode === 'fs' ? '自定义目录遍历' : '浏览器下载记录（不含历史被清掉的文件）') +
-        '\n磁盘上共 ' +
+        (settings.saveMode === 'fs' ? '自定义目录 + 浏览器下载记录' : '浏览器下载记录（不含历史被清掉的文件）') +
+        '\n索引中共 ' +
         disk +
-        ' 个 zip，本列表命中 ' +
+        ' 个不同的 zip 文件名，本列表命中 ' +
         doneItems +
         ' 部（一个文件可能对上多条重复作品）。点这里可重新扫描。';
     } else {
@@ -601,7 +575,6 @@
     state.scanning = true;
     state.metaToken++;
     state.lastError = '';
-    state.sourceUrl = url;
     $('#btnScan').disabled = true;
     $('#listStat').textContent = '抓取中…';
     $('#empty').classList.add('hidden');
@@ -615,6 +588,7 @@
 
       await refreshExisting(true);
 
+      state.sourceUrl = url;
       const artist = artistFromUrl(url);
       let raw = res.items;
       let truncated = 0;
@@ -636,14 +610,17 @@
       applyDoneFlags();
 
       const dl = state.items.filter((i) => i.downloaded).length;
+      if (res.missed?.length) state.lastError = '部分列表页读取失败，页码 ' + res.missed.join('、');
       toast(
         '抓到 ' +
           state.items.length +
           ' 部（' +
-          (res.source === 'nozomi' ? '索引直读' : '页面解析') +
+          (res.source === 'nozomi' ? '索引直读' : res.source === 'single' ? '单部作品' : '页面解析') +
           '）' +
-          (dl ? '，其中 ' + dl + ' 部本地已有 zip，已自动取消勾选' : '') +
-          (truncated ? '，另有 ' + truncated + ' 部超出上限未列出' : '')
+          (dl && settings.skipDone ? '，其中 ' + dl + ' 部本地已有 zip，已自动取消勾选' : '') +
+          (truncated ? '，另有 ' + truncated + ' 部超出上限未列出' : '') +
+          (state.lastError ? '，' + state.lastError : ''),
+        !!state.lastError
       );
       loadMeta(state.metaToken);
     } catch (e) {
@@ -660,10 +637,11 @@
   }
 
   async function loadMeta(token) {
-    const queue = state.items.slice();
+    const queue = state.items.filter((it) => !it.loaded && !it.metaError);
+    let next = 0;
     const workers = Array.from({ length: 3 }, async () => {
-      while (queue.length && token === state.metaToken) {
-        const it = queue.shift();
+      while (next < queue.length && token === state.metaToken) {
+        const it = queue[next++];
         try {
           const info = await HB.hitomi.getGallery(it.gid);
           if (token !== state.metaToken) return;
@@ -671,14 +649,15 @@
           const files = info.files || [];
           it.pages = files.length;
           // 内容指纹：页数 + 首尾图 hash。用来抓「改了名字的同一份上传」
-          it.sig = files.length
-            ? files.length + '|' + (files[0].hash || '') + '|' + (files[files.length - 1].hash || '')
+          it.sig = files[0]?.hash && files.at(-1)?.hash
+            ? files.length + '|' + files[0].hash + '|' + files.at(-1).hash
             : '';
           it.type = info.type || '';
           it.lang = info.language || '';
           it.loaded = true;
           if (!it.artist && info.artists && info.artists[0]) it.artist = info.artists[0].artist || '';
         } catch (e) {
+          if (token !== state.metaToken) return;
           it.metaError = e && e.message;
         }
         applyDoneFlag(it);
@@ -760,6 +739,7 @@
         toast('等当前任务跑完再重试');
         return;
       }
+      clearTimeout(state.stopTimer);
       if (HB.engine.retryJob(job.id)) {
         updateRunButtons();
         toast('已重新排队：' + job.title);
@@ -854,13 +834,18 @@
     return el;
   }
 
+  const changedJobs = new Set();
   let jobRenderScheduled = false;
-  function scheduleJobRender() {
+  function scheduleJobRender(job) {
+    changedJobs.add(job);
     if (jobRenderScheduled) return;
     jobRenderScheduled = true;
     requestAnimationFrame(() => {
       jobRenderScheduled = false;
-      renderJobs();
+      for (const j of changedJobs) {
+        if (state.jobEls.has(j.id)) renderJob(j);
+      }
+      changedJobs.clear();
     });
   }
 
@@ -891,9 +876,13 @@
       }
     }
 
+    renderJobStats();
+  }
+
+  function renderJobStats() {
     const s = HB.engine.stats();
     $('#jobStat').textContent =
-      s.done + '/' + s.total + (s.skipped ? ' · 跳过 ' + s.skipped : '') + (s.error ? ' · 失败 ' + s.error : '');
+      s.done + '/' + s.total + (s.skipped ? ' · 跳过 ' + s.skipped : '') + (s.error ? ' · 失败 ' + s.error : '') + (s.canceled ? ' · 取消 ' + s.canceled : '');
     syncRetryButton();
   }
 
@@ -939,17 +928,20 @@
     const it = state.items.find((i) => Number(i.gid) === Number(job.gid));
     if (it) {
       it.downloaded = true;
-      it.loaded = true;
+      it.title = job.title;
+      it.pages = job.total;
+      it.forceDownload = false;
       updateRow(it);
-      updateStats();
+      if (state.doneOnly) applyFilter();
+      else updateStats();
     }
-    syncRetryButton();
   }
 
   function onJobFail(job) {
     const rec = state.failed.find((f) => Number(f.gid) === Number(job.gid));
     if (rec) {
       rec.reason = job.error || '';
+      rec.forceDownload = job.forceDownload;
       rec.at = Date.now();
     } else {
       state.failed.unshift({
@@ -957,11 +949,11 @@
         title: job.title,
         artist: job.artist || '',
         reason: job.error || '',
+        forceDownload: job.forceDownload,
         at: Date.now()
       });
     }
     persistFailed();
-    syncRetryButton();
   }
 
   function failedCount() {
@@ -1006,7 +998,7 @@
   }
 
   function reportPath() {
-    const segs = folderSegs().map((s) => util.sanitize(s, 60));
+    const segs = util.folderParts(settings.folder);
     segs.push(REPORT_NAME);
     return segs.join('/');
   }
@@ -1025,7 +1017,9 @@
     if (state.sourceUrl) lines.push('来源  : ' + state.sourceUrl);
     lines.push('位置  : ' + ($('#pathText').textContent || '').replace(/\s*\/\s*/g, '/'));
     lines.push('');
-    lines.push('合计 ' + s.total + ' 部 — 成功 ' + ok.length + ' · 跳过(已存在) ' + skipped.length + ' · 失败 ' + bad.length);
+    lines.push('合计 ' + s.total + ' 部 — 成功 ' + ok.length + ' · 跳过(已存在) ' + skipped.length + ' · 失败 ' + bad.length +
+      (s.canceled ? ' · 取消 ' + s.canceled : '') +
+      (s.running + s.waiting ? ' · 未结束 ' + (s.running + s.waiting) : ''));
     lines.push('');
 
     if (bad.length) {
@@ -1054,27 +1048,17 @@
       lines.push('');
     }
 
-    if (!bad.length && !skipped.length && !ok.length) lines.push('（本次没有任何任务）');
-
-    return { text: lines.join('\r\n'), stats: s, failed: bad.length };
+    return lines.join('\r\n');
   }
 
   async function writeReport() {
     if (!HB.engine.jobs.length) return false;
-    const { text } = buildReport();
+    const text = buildReport();
     const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
-    const res = await HB.saver.saveFile(reportPath(), blob, {
+    await HB.saver.saveFile(reportPath(), blob, {
       conflictAction: 'overwrite',
       keepForReveal: true
     });
-    if (res.mode === 'downloads' && res.downloadId) {
-      // 报告文件通常很小，等它落盘，后面的「打开目录」才能定位到它
-      try {
-        await HB.saver.waitDownload(res.downloadId);
-      } catch (e) {
-        /* 报告写失败不影响主流程 */
-      }
-    }
     return true;
   }
 
@@ -1090,29 +1074,12 @@
     return true;
   }
 
-  /**
-   * 以 DOM 里的勾选框为准，回写 state.items.checked。
-   *
-   * 正常点击时两者本来就同步；但「已下载自动取消勾选」这类异步流程可能
-   * 在用户勾完之后才跑完，把 item.checked 改回去 —— 此时界面上的框是勾着的，
-   * 点「开始下载」却因为没有选中项而毫无反应，看起来就像队列坏了。
-   */
-  function syncChecksFromDom() {
-    let n = 0;
-    for (const it of state.items) {
-      const row = state.rows.get(it.gid);
-      if (!row) continue;
-      const box = row.querySelector('input[type="checkbox"]');
-      if (!box) continue;
-      if (box.checked && !it.checked) {
-        it.checked = true;
-        it._doneSeen = true; // 用户明确要下，别再被自动取消
-      } else if (!box.checked && it.checked) {
-        it.checked = false;
-      }
-      if (it.checked) n++;
-    }
-    return n;
+  function selectedItems() {
+    return state.items.filter((it) => {
+      const box = it._el?.chk;
+      if (box && box.checked !== it.checked) setChecked(it, box.checked);
+      return it.checked;
+    });
   }
 
   function startDownload() {
@@ -1124,8 +1091,7 @@
       // 上一次点「停止」留下的强杀计时器不能再作用于这一轮
       clearTimeout(state.stopTimer);
 
-      const sel = syncChecksFromDom();
-      const picked = state.items.filter((i) => i.checked);
+      const picked = selectedItems();
       if (!picked.length) {
         toast(state.items.length ? '请先勾选要下载的作品（当前已选 0 部）' : '还没有列表，请先抓取', true);
         return;
@@ -1134,19 +1100,16 @@
         toast('一次最多 1000 部，请分批下载', true);
         return;
       }
-      if (sel > 1000) return;
 
       // 开始下载后停止后台预读元数据，把请求让给真正的下载
+      state.resumeMeta = state.items.some((it) => !it.loaded && !it.metaError);
       state.metaToken++;
-      state.reported = false;
 
       state.jobEls.clear();
       $('#jobs').textContent = '';
       HB.engine.jobs = [];
 
-      HB.engine.enqueue(
-        picked.map((i) => ({ gid: i.gid, title: i.title, artist: i.artist, pages: i.pages }))
-      );
+      HB.engine.enqueue(picked);
 
       // 先把队列画出来再启动：万一启动阶段出异常，也不会显示成「队列为空」
       renderJobs();
@@ -1166,7 +1129,6 @@
         return;
       }
 
-      renderJobs();
       updateRunButtons();
       toast('已加入队列：' + picked.length + ' 部');
     } catch (e) {
@@ -1180,42 +1142,30 @@
     }
   }
 
-  async function retryFailed() {
-    if (HB.engine.running && !unwedgeIfStale()) {
-      toast('等当前任务跑完再重试；若已卡住，点「停止」或「清空任务」', true);
+  function retryFailed() {
+    const engine = HB.engine;
+    if (engine.running && !unwedgeIfStale()) {
+      toast('等当前任务跑完再重试，若已卡住可点「停止」或「清空任务」', true);
       return;
     }
     clearTimeout(state.stopTimer);
-
-    // 先复用面板里还在的失败 job（保留行和进度）
-    let n = HB.engine.retryFailed();
-
-    if (!n) {
-      // 面板重开过，引擎队列是空的 —— 用持久化的失败清单重建
-      const list = state.failed.slice();
-      if (!list.length) {
-        toast('没有失败的任务');
-        syncRetryButton();
-        return;
-      }
+    // 按按钮显示的并集重试，保留本批成功行，补上之前批次留下的失败项。
+    const current = new Set(engine.failedJobs().map((j) => Number(j.gid)));
+    const extra = state.failed.filter((f) => !current.has(Number(f.gid)));
+    if (extra.length) {
+      const extraIds = new Set(extra.map((f) => Number(f.gid)));
+      engine.jobs = engine.jobs.filter((j) => !extraIds.has(Number(j.gid)));
+      engine.enqueue(extra);
       state.jobEls.clear();
       $('#jobs').textContent = '';
-      HB.engine.jobs = [];
-      state.reported = false;
-      HB.engine.enqueue(list.map((f) => ({ gid: f.gid, title: f.title, artist: f.artist, pages: 0 })));
-      n = list.length;
     }
-
-    // 先渲染再启动，启动阶段出问题也不会让队列看起来是空的
-    renderJobs();
-    updateRunButtons();
-    // engine.retryFailed() 内部可能已经把这一轮跑起来了，这里别再 start 一次
-    if (!HB.engine.running && !HB.engine.start()) {
-      HB.engine.abandon();
-      updateRunButtons();
-      toast('上一轮任务没有真正结束，已强制复位，请再点一次重试', true);
+    const n = engine.retryFailed() + extra.length;
+    if (!n) {
+      toast('没有失败的任务');
+      syncRetryButton();
       return;
     }
+    if (!engine.running) engine.start();
     renderJobs();
     updateRunButtons();
     toast('已重新排队 ' + n + ' 部失败作品');
@@ -1247,7 +1197,47 @@
     if (!res.ok) toast('打不开目录：浏览器没有可用的下载记录', true);
   }
 
+  async function checkUpdate() {
+    const button = $('#btnUpdate');
+    const status = $('#updateStatus');
+    const dialog = $('#updateDialog');
+    button.disabled = true;
+    $('#updateSteps').hidden = $('#updateZip').hidden = true;
+    status.textContent = '正在读取 GitHub 上的版本信息…';
+    dialog.showModal();
+    try {
+      const local = chrome.runtime.getManifest();
+      const result = await HB.checkUpdate(local);
+      status.textContent = (result.newer ? '发现新版本' : '没有更高版本') +
+        '。当前 v' + local.version + '，GitHub v' + result.version + '。';
+      $('#updateSteps').hidden = $('#updateZip').hidden = !result.newer;
+    } catch (e) {
+      status.textContent = '检查失败，请检查网络或稍后重试。' + (e.name === 'TimeoutError' ? '连接超时' : e.message);
+    } finally {
+      button.disabled = false;
+    }
+  }
+
   function wireEvents() {
+    $('#btnUpdate').addEventListener('click', checkUpdate);
+    chrome.runtime?.onMessage?.addListener((msg, sender, reply) => {
+      if (msg?.type !== 'hb-source' || sender.id !== chrome.runtime.id) return;
+      chrome.tabs.getCurrent().then((tab) => {
+        if (!tab) return reply(null);
+        reply({ id: tab.id, windowId: tab.windowId });
+        if (!isHitomiUrl(msg.url)) return;
+        $('#srcUrl').value = msg.url;
+        if (msg.url === state.sourceUrl) return;
+        if (HB.engine.running || state.scanning) {
+          toast('当前任务仍在进行，新地址已填入，稍后可点「抓取列表」');
+          return;
+        }
+        history.replaceState(null, '', '?src=' + encodeURIComponent(msg.url));
+        scan(msg.url);
+      });
+      return true;
+    });
+
     $('#scanForm').addEventListener('submit', (e) => {
       e.preventDefault();
       scan($('#srcUrl').value);
@@ -1283,7 +1273,7 @@
         applyDoneFlags();
         const hit = state.items.filter((i) => i.downloaded).length;
         updateDiag();
-        toast('重新扫描完成：磁盘 ' + state.existingNames.size + ' 个 zip，本列表命中 ' + hit + ' 部');
+        toast('重新扫描完成，索引中有 ' + state.existingNames.size + ' 个 zip，本列表命中 ' + hit + ' 部');
       } catch (e) {
         toast('扫描失败：' + (e && e.message ? e.message : e), true);
       } finally {
@@ -1295,7 +1285,6 @@
       const on = e.target.checked;
       for (const it of visibleItems()) {
         setChecked(it, on);
-        if (on) it._doneSeen = true; // 用户明确要下，别再自动取消
       }
       updateStats();
     });
@@ -1306,16 +1295,13 @@
       HB.engine.stop();
       toast('正在停止…');
 
-      // 常规停止只是「不再取下一部」。如果当前这部卡在一个不回头的
-      // await 上（保存框没人点、文件被占用），循环走不出来，面板会一直
-      // 显示「进行中」且「开始下载」点不动。等几秒还没停就从外部强杀。
+      // 底层 API 没有响应取消请求时，仍需释放队列。
       clearTimeout(state.stopTimer);
       state.stopTimer = setTimeout(() => {
         if (!HB.engine.running) return;
         const n = HB.engine.abandon();
         state.jobEls.clear();
         $('#jobs').textContent = '';
-        state.reported = true;
         renderJobs();
         updateRunButtons();
         toast('任务卡住了，已强制结束（放弃 ' + n + ' 部）');
@@ -1344,7 +1330,6 @@
 
       state.jobEls.clear();
       $('#jobs').textContent = '';
-      state.reported = true; // 别让残留状态再触发一次结果报告
       clearTimeout(state.stopTimer);
 
       renderJobs();
@@ -1374,8 +1359,14 @@
 
     const bind = (id, key, isNum, isCheck) => {
       $(id).addEventListener('change', (e) => {
-        settings[key] = isCheck ? e.target.checked : isNum ? Number(e.target.value) : e.target.value;
+        const input = e.target;
+        if (isNum) {
+          const value = input.value === '' ? DEFAULT_SETTINGS[key] : Math.trunc(input.valueAsNumber);
+          input.value = Math.max(Number(input.min), Math.min(Number(input.max), value));
+        }
+        settings[key] = isCheck ? input.checked : isNum ? input.valueAsNumber : input.value;
         saveSettings();
+        if (key === 'skipDone') applyDoneFlags();
         renderPathText();
       });
     };
@@ -1392,39 +1383,33 @@
       $('#pasteArea').focus();
     });
     $('#btnPasteCancel').addEventListener('click', () => $('#pasteModal').classList.add('hidden'));
-    $('#btnPasteOk').addEventListener('click', () => {
+    $('#btnPasteOk').addEventListener('click', async () => {
       const lines = $('#pasteArea').value.split(/[\s,;]+/).filter(Boolean);
-      const added = [];
+      const seen = new Set(state.items.map((it) => it.gid));
+      let added = 0;
+      let overflow = false;
       for (const line of lines) {
-        let gid = 0;
-        if (/^\d{3,}$/.test(line)) gid = Number(line);
-        else {
-          const m = line.match(/-(\d+)\.html/) || line.match(/\/(?:reader|galleries)\/(\d+)/);
-          if (m) gid = Number(m[1]);
+        const gid = /^\d+$/.test(line) ? Number(line) : HB.hitomi.classifyUrl(line).gid;
+        if (!Number.isSafeInteger(gid) || gid <= 0 || seen.has(gid)) continue;
+        if (state.items.length >= LIST_CAP) {
+          overflow = true;
+          break;
         }
-        if (gid && !state.items.some((i) => i.gid === gid)) {
-          state.items.push({
-            gid,
-            title: '',
-            url: '',
-            artist: '',
-            pages: 0,
-            checked: true,
-            order: state.items.length
-          });
-          added.push(gid);
-        }
+        seen.add(gid);
+        state.items.push({ gid, title: '', url: '', artist: '', pages: 0, checked: true, order: state.items.length });
+        added++;
       }
-      if (!added.length) {
-        toast('没有解析出有效的作品 ID', true);
+      if (!added) {
+        toast(overflow ? '列表已满（最多 ' + LIST_CAP + ' 部）' : '没有可添加的作品，请检查地址或重复 ID', true);
         return;
       }
       $('#pasteModal').classList.add('hidden');
       $('#pasteArea').value = '';
       renderList(state.items);
+      await refreshExisting(true);
       applyDoneFlags();
-      loadMeta(state.metaToken);
-      toast('已添加 ' + added.length + ' 部');
+      loadMeta(++state.metaToken);
+      toast('已添加 ' + added + ' 部' + (overflow ? '，其余超出列表上限' : ''));
     });
 
     $('#btnReset').addEventListener('click', async () => {
@@ -1465,8 +1450,8 @@
     const hit = state.items.filter((i) => i.downloaded).length;
     lines.push(
       '索引   : ' +
-        (settings.saveMode === 'fs' ? '自定义目录遍历' : '浏览器下载记录') +
-        '，磁盘 zip ' +
+        (settings.saveMode === 'fs' ? '自定义目录 + 浏览器下载记录' : '浏览器下载记录') +
+        '，不同的 zip 文件名 ' +
         state.existingNames.size +
         ' 个'
     );
@@ -1499,7 +1484,7 @@
     try {
       if (!chrome.runtime || typeof chrome.runtime.sendMessage !== 'function') return;
       chrome.runtime.sendMessage({ type: 'hb-ensure-referer' }, (res) => {
-        if (chrome.runtime.lastError) return; // SW 还没醒：不影响，下载前还会再确认
+        if (chrome.runtime.lastError) return;
         if (res && res.ok === false) {
           toast('图片请求的 Referer 规则没装上，图床会返回 404；请到扩展页重新加载本扩展', true);
         }
@@ -1524,24 +1509,29 @@
     ensureRefererRule();
 
     HB.engine.onUpdate = (job, eng) => {
-      // 已经被「清空/放弃」的孤儿任务，晚到的完成/失败通知一律不理：
-      // 否则它会把已放弃的作品记成「已下载」，或者把过期状态画回列表里
-      if (job && eng.jobs.indexOf(job) < 0) return;
       if (job) {
         if (job.status === 'done' || job.status === 'skipped') onJobOk(job);
         else if (job.status === 'error') onJobFail(job);
+        scheduleJobRender(job);
+        if (['done', 'skipped', 'error', 'canceled'].includes(job.status)) renderJobStats();
+        return;
       }
-      scheduleJobRender();
-
-      if (!eng.running) {
-        updateRunButtons();
-        const s = eng.stats();
-        if (s.total && eng.settled() === s.total && !state.reported) {
-          state.reported = true;
-          const { failed } = buildReport();
-          writeReport().catch(() => {});
-          toast('全部结束：成功 ' + s.done + ' 部' + (s.skipped ? '，跳过 ' + s.skipped + ' 部' : '') + (failed ? '，失败 ' + failed + ' 部' : ''));
-        }
+      updateRunButtons();
+      if (eng.running) {
+        renderJobs();
+        return;
+      }
+      clearTimeout(state.stopTimer);
+      const s = eng.stats();
+      if (s.waiting) return;
+      if (state.resumeMeta) {
+        state.resumeMeta = false;
+        loadMeta(++state.metaToken);
+      }
+      if (s.total && !s.canceled && !s.running) {
+        writeReport().catch((e) => toast('写报告失败：' + e.message, true));
+        toast('全部结束：成功 ' + s.done + ' 部' + (s.skipped ? '，跳过 ' + s.skipped + ' 部' : '') +
+          (s.error ? '，失败 ' + s.error + ' 部' : ''));
       }
     };
 
@@ -1594,7 +1584,7 @@
 
     // 地址来源：?src= 参数 > 当前标签页
     const qs = new URL(location.href).searchParams.get('src');
-    let target = qs ? decodeURIComponent(qs) : '';
+    let target = qs && isHitomiUrl(qs) ? qs : '';
 
     if (!target) {
       try {

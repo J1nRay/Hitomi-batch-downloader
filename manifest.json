@@ -1,13 +1,12 @@
 {
   "manifest_version": 3,
   "name": "Hitomi 批量下载器",
-  "version": "1.1.5",
+  "version": "1.1.6",
   "description": "在 Hitomi 的作者/标签/搜索列表页批量抓取作品，逐部打包成 ZIP；支持重复识别、失败重试、已下载跳过与自定义保存目录。",
   "minimum_chrome_version": "110",
   "permissions": [
     "downloads",
     "storage",
-    "tabs",
     "contextMenus",
     "unlimitedStorage",
     "declarativeNetRequestWithHostAccess"

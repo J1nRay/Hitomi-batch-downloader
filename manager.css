@@ -680,6 +680,11 @@ main {
 }
 .modal-box textarea:focus { border-color: var(--accent); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 14px; }
+#updateDialog { color: var(--text); }
+#updateDialog::backdrop { background: rgba(15, 16, 24, 0.5); }
+#updateDialog .modal-actions { align-items: center; gap: 16px; }
+#updateDialog a { color: var(--accent); }
+#updateDialog p { margin: 10px 0; }
 
 .toast {
   position: fixed;

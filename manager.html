@@ -10,13 +10,16 @@
     <div class="brand">
       <div class="logo">H</div>
       <div class="brand-text">
-        <h1>Hitomi 批量下载器 <span id="ver" class="ver" title="扩展版本">v—</span></h1>
+        <h1>Hitomi 批量下载器 <span id="ver" class="ver" title="扩展版本">v—</span>
+          <button type="button" id="btnUpdate" class="link" aria-haspopup="dialog">检查更新</button>
+        </h1>
         <p>作者 / 标签 / 搜索页 → 逐部打包成 ZIP</p>
       </div>
     </div>
     <form id="scanForm" class="urlbar" autocomplete="off">
       <input
         id="srcUrl"
+        aria-label="Hitomi 页面地址"
         type="text"
         spellcheck="false"
         placeholder="粘贴 hitomi.la 列表页地址，例如 https://hitomi.la/artist/nanao-chinese.html"
@@ -31,9 +34,9 @@
         <label class="chk"><input type="checkbox" id="chkAll" /><span>全选</span></label>
         <span id="listStat" class="muted">尚未抓取</span>
         <span id="dupStat" class="dupstat" hidden></span>
-        <span id="doneStat" class="donestat" hidden></span>
+        <button type="button" id="doneStat" class="donestat" hidden></button>
         <div class="grow"></div>
-        <input id="filter" class="filter" type="search" placeholder="筛选标题 / ID" />
+        <input id="filter" class="filter" type="search" aria-label="筛选标题或 ID" placeholder="筛选标题 / ID" />
         <select id="sortSel" class="sortsel" title="列表排序方式">
           <option value="default">原始顺序</option>
           <option value="title">名称 A→Z</option>
@@ -51,7 +54,7 @@
           <input type="checkbox" id="chkUndoneOnly" /><span>只看未下载</span>
         </label>
         <button id="btnDedup" class="ghost sm" type="button" disabled
-          title="每组重复里只保留页数最少的一部（页数多往往是因为多了广告页），其余取消勾选">
+          title="每组已勾选的重复作品只保留页数最少的一部，其余取消勾选">
           重复只留一份
         </button>
         <div class="grow"></div>
@@ -103,7 +106,7 @@
             <label for="setFormat">图片格式</label>
             <select id="setFormat">
               <option value="auto">自动（优先 WebP，体积小）</option>
-              <option value="original">原图（保留上传时的格式）</option>
+              <option value="original">原图优先（不可用时回退）</option>
             </select>
           </div>
 
@@ -122,7 +125,7 @@
             <label class="chk small">
               <input type="checkbox" id="setSub" checked /><span>按作者建子文件夹</span>
             </label>
-            <label class="chk small" title="本地已有同名 zip 时自动取消勾选，下载时也会直接跳过">
+            <label class="chk small" title="自动取消已下载作品的勾选，手动重新勾选可另存一份">
               <input type="checkbox" id="setSkipDone" checked /><span>跳过已下载</span>
             </label>
           </div>
@@ -165,7 +168,7 @@
     <div class="modal-box">
       <h3>手动粘贴作品链接</h3>
       <p class="muted">每行一个作品页地址，也可以直接写数字 ID。</p>
-      <textarea id="pasteArea" rows="9" spellcheck="false"
+      <textarea id="pasteArea" rows="9" spellcheck="false" aria-label="作品页地址或数字 ID"
         placeholder="https://hitomi.la/manga/fleur-中文-4174364.html&#10;4174364"></textarea>
       <div class="modal-actions">
         <button id="btnPasteCancel" class="ghost" type="button">取消</button>
@@ -174,12 +177,27 @@
     </div>
   </div>
 
-  <div id="toast" class="toast"></div>
+  <dialog id="updateDialog" class="modal-box" aria-labelledby="updateTitle">
+    <h3 id="updateTitle">检查更新</h3>
+    <p id="updateStatus" role="status"></p>
+    <div id="updateSteps" hidden>
+      <p>请等下载结束，关闭面板，双击原扩展目录内的「更新插件.cmd」。确认版本后，工具会先备份再覆盖。</p>
+      <p>也可下载 ZIP，解压后将文件覆盖到原目录。完成后到 <code>chrome://extensions/</code> 重新加载扩展，再刷新站点页面。请勿卸载。</p>
+    </div>
+    <form class="modal-actions" method="dialog">
+      <a href="https://github.com/J1nRay/Hitomi-batch-downloader" target="_blank" rel="noopener noreferrer">查看 GitHub</a>
+      <a id="updateZip" href="https://github.com/J1nRay/Hitomi-batch-downloader/archive/refs/heads/main.zip" target="_blank" rel="noopener noreferrer" hidden>下载 ZIP</a>
+      <button class="ghost sm" autofocus>关闭</button>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script src="lib/zip.js"></script>
   <script src="lib/hitomi.js"></script>
   <script src="lib/saver.js"></script>
   <script src="lib/engine.js"></script>
+  <script src="lib/update.js"></script>
   <script src="manager.js"></script>
 </body>
 </html>

@@ -9,34 +9,29 @@ function managerUrl(srcUrl) {
   return srcUrl ? base + '?src=' + encodeURIComponent(srcUrl) : base;
 }
 
-async function openManager(srcUrl) {
-  const base = chrome.runtime.getURL(MANAGER_PATH);
+function sourceUrl(raw) {
   try {
-    const tabs = await chrome.tabs.query({});
-    const existing = tabs.find((t) => t.url && t.url.indexOf(base) === 0);
-    if (existing) {
-      await chrome.tabs.update(existing.id, { url: managerUrl(srcUrl), active: true });
-      if (existing.windowId != null) {
-        await chrome.windows.update(existing.windowId, { focused: true });
-      }
+    const u = new URL(raw);
+    if (/^https?:$/.test(u.protocol) && !u.username && !u.password && /(^|\.)hitomi\.la$/i.test(u.hostname)) return u.href;
+  } catch { /* 非网页标签 */ }
+  return '';
+}
+
+async function openManager(raw) {
+  const srcUrl = sourceUrl(raw);
+  // 让面板返回自己的标签 ID，避免读取所有标签的网址或重载下载队列。
+  try {
+    const tab = await chrome.runtime.sendMessage({ type: 'hb-source', url: srcUrl });
+    if (tab?.id != null) {
+      await chrome.tabs.update(tab.id, { active: true });
+      if (tab.windowId != null) await chrome.windows.update(tab.windowId, { focused: true });
       return;
     }
-  } catch (e) {
-    /* 查询失败就直接开新标签 */
-  }
+  } catch { /* 还没有面板，或者标签已关闭 */ }
   await chrome.tabs.create({ url: managerUrl(srcUrl) });
 }
 
-/**
- * Hitomi 的图床**强制校验 Referer**：不带 Referer 时，图片地址一律返回 404
- * （实测同一个 avif 地址：无 Referer → 404；带 Referer → 200/206）。
- * 扩展页面发起的 fetch 不会自动带 Referer，所以必须用规则补上——
- * 这也是「所有图片都 404 / 所有候选模板都不可用」的唯一成因。
- *
- * 用动态规则去改，而不是写死在 manifest 里——万一某个 Chrome 版本不允许改这个头，
- * 这里只会静默失败，不影响扩展加载和其余功能。
- * 返回是否装上了，面板会据此给提示。
- */
+// 只修改由本扩展发起的请求，避免影响用户在其他标签页中的浏览。
 async function setupRefererRule() {
   try {
     await chrome.declarativeNetRequest.updateDynamicRules({
@@ -50,8 +45,9 @@ async function setupRefererRule() {
             requestHeaders: [{ header: 'Referer', operation: 'set', value: 'https://hitomi.la/' }]
           },
           condition: {
+            initiatorDomains: [chrome.runtime.id],
             requestDomains: ['hitomi.la', 'gold-usergeneratedcontent.net'],
-            resourceTypes: ['xmlhttprequest', 'image', 'media', 'other']
+            resourceTypes: ['xmlhttprequest']
           }
         }
       ]
@@ -63,14 +59,9 @@ async function setupRefererRule() {
   }
 }
 
-// SW 每次被唤醒都补一次：动态规则虽然会持久化，但重载扩展 / 清配置后可能丢。
-// 这一步不能只挂在 onInstalled 上——那个事件在「刷新扩展」时并不总会触发。
-setupRefererRule();
+const refererReady = setupRefererRule();
 
-chrome.action.onClicked.addListener((tab) => {
-  const url = tab && tab.url && /hitomi\.la/i.test(tab.url) ? tab.url : '';
-  openManager(url);
-});
+chrome.action.onClicked.addListener((tab) => openManager(tab?.url));
 
 chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.create(
@@ -82,14 +73,11 @@ chrome.runtime.onInstalled.addListener(() => {
     },
     () => void chrome.runtime.lastError
   );
-  setupRefererRule();
 });
-
-chrome.runtime.onStartup.addListener(setupRefererRule);
 
 chrome.contextMenus.onClicked.addListener((info) => {
   if (info.menuItemId !== MENU_ID) return;
-  openManager(info.linkUrl || info.pageUrl || '');
+  openManager(sourceUrl(info.linkUrl) || info.pageUrl);
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -100,7 +88,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   // 面板打开时会主动确认一次：Referer 规则没装上，图片会全部 404
   if (msg && msg.type === 'hb-ensure-referer') {
-    setupRefererRule().then((ok) => sendResponse({ ok: ok }));
+    refererReady.then((ok) => ok || setupRefererRule()).then((ok) => sendResponse({ ok }));
     return true; // 异步回复
   }
   return false;
